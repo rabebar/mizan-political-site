@@ -21,6 +21,16 @@ let serverMode = false;
 let serverNews = null;
 let editingNewsId = "";
 let activeAdminTab = "overview";
+// The admin panel lives on its own page (/admin); the public pages do not include it.
+const isAdminPage = Boolean(document.querySelector("#adminDialog"));
+
+async function fetchFullNewsItem(id) {
+  const item = await apiRequest(`/api/news/${encodeURIComponent(id)}`);
+  if (Array.isArray(serverNews)) {
+    serverNews = serverNews.map((newsItem) => newsItem.id === item.id ? item : newsItem);
+  }
+  return item;
+}
 
 function loadInitialServerNews() {
   const initialNewsScript = document.querySelector("#initialNewsData");
@@ -456,6 +466,12 @@ function renderPostView(id) {
     return;
   }
 
+  if (item.bodyOmitted && !item.body) {
+    fetchFullNewsItem(id).then(() => {
+      if (getPostIdFromLocation() === id) renderPostView(id);
+    }).catch(() => {});
+  }
+
   document.title = `${item.title} | مؤسسة الميزان السياسي`;
   setHomeVisibility(false);
   postView.innerHTML = `
@@ -596,12 +612,19 @@ function renderSite() {
 }
 
 function openAdmin() {
+  if (!isAdminPage) {
+    location.href = "/admin";
+    return;
+  }
   document.querySelector("#adminDialog").showModal();
   renderAdminState();
 }
 
 function closeAdmin() {
-  document.querySelector("#adminDialog").close();
+  if (isAdminPage) {
+    location.href = "/";
+    return;
+  }
   if (location.hash === "#admin") {
     history.replaceState(null, "", location.pathname + location.search);
   }
@@ -868,6 +891,7 @@ function placementName(placement) {
 
 function fillCategorySelect() {
   const select = document.querySelector('select[name="category"]');
+  if (!select) return;
   select.innerHTML = categories
     .filter((category) => category.id !== "home")
     .map((category) => `<option value="${category.id}">${category.label}</option>`)
@@ -1007,9 +1031,17 @@ document.addEventListener("click", async (event) => {
 
   const editButton = event.target.closest("[data-edit]");
   if (editButton) {
-    const item = getNews().find((newsItem) => newsItem.id === editButton.dataset.edit);
+    let item = getNews().find((newsItem) => newsItem.id === editButton.dataset.edit);
     if (!item) {
       return;
+    }
+    if (item.bodyOmitted && !item.body) {
+      try {
+        item = await fetchFullNewsItem(item.id);
+      } catch {
+        alert("تعذر تحميل نص المادة كاملًا. حاول مرة أخرى.");
+        return;
+      }
     }
     const form = document.querySelector("#newsForm");
     const fields = form.elements;
@@ -1037,13 +1069,13 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-document.querySelector("#adminDialog").addEventListener("close", () => {
-  if (location.hash === "#admin") {
-    history.replaceState(null, "", location.pathname + location.search);
+document.querySelector("#adminDialog")?.addEventListener("close", () => {
+  if (isAdminPage) {
+    location.href = "/";
   }
 });
 
-document.querySelector("#loginForm").addEventListener("submit", async (event) => {
+document.querySelector("#loginForm")?.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const fields = form.elements;
@@ -1093,7 +1125,7 @@ document.querySelector("#loginForm").addEventListener("submit", async (event) =>
   renderAdminState();
 });
 
-document.querySelector("#adminUserForm").addEventListener("submit", async (event) => {
+document.querySelector("#adminUserForm")?.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const fields = form.elements;
@@ -1115,7 +1147,7 @@ document.querySelector("#adminUserForm").addEventListener("submit", async (event
   }
 });
 
-document.querySelector("#newsForm").addEventListener("submit", async (event) => {
+document.querySelector("#newsForm")?.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const fields = form.elements;
@@ -1155,7 +1187,7 @@ document.querySelector("#newsForm").addEventListener("submit", async (event) => 
   renderAdminSummary();
 });
 
-document.querySelector("#newsForm").addEventListener("reset", (event) => {
+document.querySelector("#newsForm")?.addEventListener("reset", (event) => {
   const form = event.currentTarget;
   setTimeout(() => {
     form.elements.id.value = "";
@@ -1172,7 +1204,7 @@ document.querySelector("#searchForm").addEventListener("submit", (event) => {
 
 window.addEventListener("hashchange", () => {
   if (location.hash === "#admin") {
-    openAdmin();
+    location.href = "/admin";
     return;
   }
   renderSite();
@@ -1181,17 +1213,32 @@ window.addEventListener("hashchange", () => {
 window.addEventListener("popstate", renderSite);
 
 async function initApp() {
+  // Old bookmarks with #admin now go to the separate admin page.
+  if (!isAdminPage && location.hash === "#admin") {
+    location.replace("/admin");
+    return;
+  }
+
   loadInitialServerNews();
   fillCategorySelect();
   renderSite();
 
-  const synced = await syncNewsFromServer();
-  if (synced) {
+  if (isAdminPage) {
+    // Admins get the full articles (with bodies) so editing never drops text.
+    const hasSession = Boolean(currentAdmin && currentAdminPassword);
+    const synced = await syncNewsFromServer(hasSession);
+    if (!synced && hasSession) await syncNewsFromServer();
     renderSite();
+    openAdmin();
+    return;
   }
 
-  if (location.hash === "#admin") {
-    openAdmin();
+  // The page already carries the article list; no second request is needed.
+  if (!serverMode) {
+    const synced = await syncNewsFromServer();
+    if (synced) {
+      renderSite();
+    }
   }
 }
 

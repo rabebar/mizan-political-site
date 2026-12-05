@@ -213,26 +213,44 @@ function metaTagsForPost(request, item, url) {
   ${image ? `<meta name="twitter:image" content="${escapeHtml(image)}">` : ""}`;
 }
 
+async function sendAdminPage(response) {
+  const html = await readFile(join(root, "admin.html"), "utf8");
+  response.writeHead(200, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "x-robots-tag": "noindex, nofollow"
+  });
+  response.end(html);
+}
+
 async function sendIndex(response, request, url) {
   let html = await readFile(join(root, "index.html"), "utf8");
   let item = null;
   let initialNews = [];
+  let allNews = [];
 
   try {
-    initialNews = (await getNewsItems()).map(publicNewsItem);
+    allNews = await getNewsItems();
+    initialNews = allNews.map(listNewsItem);
   } catch (error) {
     console.error("Initial news load failed:", error.message);
   }
 
   if (url.pathname.startsWith("/post/")) {
     const id = decodeURIComponent(url.pathname.replace("/post/", ""));
-    item = initialNews.find((newsItem) => newsItem.id === id) || null;
+    item = allNews.find((newsItem) => newsItem.id === id) || null;
     if (!item) {
       try {
         item = await getNewsItem(id);
       } catch (error) {
         console.error("Post lookup failed:", error.message);
       }
+    }
+    if (item) {
+      const full = publicNewsItem(item);
+      initialNews = initialNews.some((newsItem) => newsItem.id === full.id)
+        ? initialNews.map((newsItem) => newsItem.id === full.id ? full : newsItem)
+        : [full, ...initialNews];
     }
     const title = escapeHtml(item?.title ? `${item.title} | مؤسسة الميزان السياسي` : "مؤسسة الميزان السياسي للأبحاث والترجمة الإعلامية");
     html = html
@@ -266,38 +284,104 @@ function clientIp(request) {
   return forwardedFor || request.socket.remoteAddress || "unknown";
 }
 
-async function getGitHubAnalyticsEvents() {
-  const path = "data/analytics.json";
-  const file = await getGitHubContent(path);
-  if (!file.content) return [];
-  const data = JSON.parse(file.content);
-  if (!Array.isArray(data)) {
-    throw new Error("data/analytics.json in the content repository must contain an array");
-  }
-  return data;
+// Visits are kept in memory and written to data/analytics/YYYY-MM.json in batches, so the content
+// repository gets one commit every few minutes instead of one per visit, and no file grows without limit.
+// The old data/analytics.json is no longer written; it is read once and counted in the totals.
+const ANALYTICS_FLUSH_MS = 5 * 60 * 1000;
+const ANALYTICS_FLUSH_SIZE = 40;
+let pendingVisits = [];
+let analyticsFlushing = null;
+const recentVisitors = new Map();
+let legacyAnalytics = null;
+
+function monthKey(time) {
+  return new Date(time).toISOString().slice(0, 7);
 }
 
-async function saveGitHubAnalyticsEvents(events) {
-  const path = "data/analytics.json";
-  let lastError = null;
+function compactEvent(event) {
+  return { t: Number(event.created_at ?? event.t), p: event.post_id ?? event.p ?? null, c: event.category ?? event.c ?? null };
+}
 
+async function getLegacyGitHubAnalytics() {
+  if (legacyAnalytics) return legacyAnalytics;
+  const file = await getGitHubContent("data/analytics.json");
+  const data = file.content ? JSON.parse(file.content) : [];
+  legacyAnalytics = Array.isArray(data) ? data.map(compactEvent) : [];
+  return legacyAnalytics;
+}
+
+async function getGitHubAnalyticsEvents() {
+  const entries = await listGitHubDirectory("data/analytics");
+  const months = entries.filter((entry) => /^\d{4}-\d{2}\.json$/.test(entry.name)).map((entry) => entry.name);
+  const stored = [];
+  for (const name of months) {
+    const file = await getGitHubContent(`data/analytics/${name}`);
+    const data = file.content ? JSON.parse(file.content) : [];
+    if (Array.isArray(data)) stored.push(...data);
+  }
+  return [...(await getLegacyGitHubAnalytics()), ...stored, ...pendingVisits];
+}
+
+async function appendGitHubAnalyticsMonth(month, events) {
+  const path = `data/analytics/${month}.json`;
+  let lastError = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const file = await getGitHubContent(path);
-      await putGitHubContent(path, JSON.stringify(events, null, 2), "Update Mizan analytics", file.sha || null);
+      const current = file.content ? JSON.parse(file.content) : [];
+      if (file.sha && !Array.isArray(current)) throw new Error(`${path} must contain an array`);
+      const next = [...(Array.isArray(current) ? current : []), ...events];
+      await putGitHubContent(path, JSON.stringify(next), `Mizan analytics ${month}: +${events.length}`, file.sha || null);
       return;
     } catch (error) {
       lastError = error;
-      const message = String(error.message || "");
-      if (message.includes("409") || message.includes("Conflict")) {
-        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      if (String(error.message || "").match(/409|Conflict/)) {
+        await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
         continue;
       }
       throw error;
     }
   }
-
   throw lastError || new Error("Could not update analytics file");
+}
+
+async function flushVisits() {
+  if (!contentGitHubConfigured || !pendingVisits.length) return;
+  if (analyticsFlushing) return analyticsFlushing;
+  const batch = pendingVisits;
+  pendingVisits = [];
+  analyticsFlushing = (async () => {
+    const byMonth = new Map();
+    for (const event of batch) {
+      const month = monthKey(event.t);
+      if (!byMonth.has(month)) byMonth.set(month, []);
+      byMonth.get(month).push(event);
+    }
+    for (const [month, events] of byMonth) {
+      try {
+        await appendGitHubAnalyticsMonth(month, events);
+      } catch (error) {
+        console.error("Analytics flush failed, keeping visits for the next try:", error.message);
+        pendingVisits = [...events, ...pendingVisits];
+      }
+    }
+  })().finally(() => {
+    analyticsFlushing = null;
+  });
+  return analyticsFlushing;
+}
+
+if (contentGitHubConfigured) {
+  setInterval(() => flushVisits().catch(() => {}), ANALYTICS_FLUSH_MS).unref();
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.once(signal, async () => {
+      try {
+        await Promise.race([flushVisits(), new Promise((resolve) => setTimeout(resolve, 8000))]);
+      } finally {
+        process.exit(0);
+      }
+    });
+  }
 }
 
 async function recordVisit(request, url, item = null) {
@@ -317,31 +401,23 @@ async function recordVisit(request, url, item = null) {
   const recentWindow = Date.now() - 30 * 60 * 1000;
 
   if (contentGitHubConfigured) {
-    const events = await getGitHubAnalyticsEvents();
-    const duplicate = events.some((event) => {
-      return event.visitor_hash === visitorHash
-        && event.user_agent_hash === userAgentHash
-        && String(event.path || "") === String(path)
-        && Number(event.created_at || 0) >= recentWindow;
-    });
-    if (duplicate) {
+    const key = `${visitorHash}:${userAgentHash}:${path}`;
+    const now = Date.now();
+    if ((recentVisitors.get(key) || 0) >= recentWindow) {
       return;
     }
-
-    const next = [
-      ...events,
-      {
-        id: randomUUID(),
-        path,
-        post_id: item?.id || null,
-        category: item?.category || (path === "/" ? "home" : null),
-        visitor_hash: visitorHash,
-        user_agent_hash: userAgentHash,
-        created_at: Date.now()
+    recentVisitors.set(key, now);
+    if (recentVisitors.size > 5000) {
+      for (const [entryKey, seenAt] of recentVisitors) {
+        if (seenAt < recentWindow) recentVisitors.delete(entryKey);
       }
-    ];
-    await saveGitHubAnalyticsEvents(next);
+    }
+    pendingVisits.push({ t: now, p: item?.id || null, c: item?.category || (path === "/" ? "home" : null) });
+    if (pendingVisits.length >= ANALYTICS_FLUSH_SIZE) {
+      flushVisits().catch(() => {});
+    }
     return;
+
   }
 
   const pool = await getPool();
@@ -368,11 +444,13 @@ async function recordVisit(request, url, item = null) {
 }
 
 async function requireAdmin(request) {
+  if (loginBlocked(request)) throw tooManyAttempts();
   const username = request.headers["x-admin-user"] || "";
   const password = request.headers["x-admin-pass"] || "";
   const admins = await getAdmins();
   const found = admins.find((admin) => admin.username === username && admin.passwordHash === hashPassword(password));
   if (!found) {
+    noteLoginFailure(request);
     throw Object.assign(new Error("Unauthorized"), { status: 401 });
   }
   return found;
@@ -452,6 +530,36 @@ function publicNewsItem(item) {
   };
 }
 
+// List view without the article body: keeps every page light no matter how many articles exist.
+function listNewsItem(item) {
+  const { body, ...rest } = publicNewsItem(item);
+  return { ...rest, bodyOmitted: Boolean(body) };
+}
+
+// Simple in-memory limit on failed admin logins per IP.
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 8;
+const loginFailures = new Map();
+
+function loginBlocked(request) {
+  const entry = loginFailures.get(clientIp(request));
+  return Boolean(entry && entry.count >= LOGIN_MAX_FAILURES && Date.now() - entry.first < LOGIN_WINDOW_MS);
+}
+
+function noteLoginFailure(request) {
+  const ip = clientIp(request);
+  const entry = loginFailures.get(ip);
+  if (!entry || Date.now() - entry.first >= LOGIN_WINDOW_MS) loginFailures.set(ip, { count: 1, first: Date.now() });
+  else entry.count += 1;
+  if (loginFailures.size > 2000) {
+    for (const [key, value] of loginFailures) if (Date.now() - value.first >= LOGIN_WINDOW_MS) loginFailures.delete(key);
+  }
+}
+
+function tooManyAttempts() {
+  return Object.assign(new Error("Too many login attempts, try again later"), { status: 429 });
+}
+
 function githubApiHeaders() {
   return {
     "accept": "application/vnd.github+json",
@@ -471,7 +579,27 @@ async function getGitHubContent(path) {
   if (response.status === 404) return { content: null, sha: null };
   if (!response.ok) throw new Error(`Content repository read failed (${response.status})`);
   const file = await response.json();
-  return { content: Buffer.from(file.content.replace(/\n/g, ""), "base64").toString("utf8"), sha: file.sha };
+  let encoded = String(file.content || "");
+  if (!encoded && Number(file.size || 0) > 0) {
+    // GitHub's contents API leaves `content` empty for files over 1 MB; read the blob instead (up to 100 MB).
+    const blobResponse = await fetch(`https://api.github.com/repos/${encodeURIComponent(contentGitHubOwner)}/${encodeURIComponent(contentGitHubRepo)}/git/blobs/${file.sha}`, {
+      headers: githubApiHeaders()
+    });
+    if (!blobResponse.ok) throw new Error(`Content repository blob read failed (${blobResponse.status})`);
+    encoded = String((await blobResponse.json()).content || "");
+    if (!encoded) throw new Error(`Content repository returned an empty body for ${path}`);
+  }
+  return { content: Buffer.from(encoded.replace(/\n/g, ""), "base64").toString("utf8"), sha: file.sha };
+}
+
+async function listGitHubDirectory(path) {
+  const response = await fetch(`${githubContentsUrl(path)}?ref=${encodeURIComponent(contentGitHubBranch)}`, {
+    headers: githubApiHeaders()
+  });
+  if (response.status === 404) return [];
+  if (!response.ok) throw new Error(`Content repository listing failed (${response.status})`);
+  const entries = await response.json();
+  return Array.isArray(entries) ? entries : [];
 }
 
 async function putGitHubContent(path, content, message, existingSha = null) {
@@ -491,22 +619,54 @@ async function putGitHubContent(path, content, message, existingSha = null) {
   }
 }
 
-async function getGitHubNews() {
+const NEWS_CACHE_MS = 5 * 60 * 1000;
+let newsCache = null;
+let newsCacheAt = 0;
+let newsCacheLoading = null;
+
+async function fetchGitHubNews() {
   const file = await getGitHubContent("data/news.json");
-  if (!file.content) return [];
+  if (!file.sha) return { news: [], sha: null };
   const news = JSON.parse(file.content);
   if (!Array.isArray(news)) throw new Error("data/news.json in the content repository must contain an array");
-  return news;
+  return { news, sha: file.sha };
+}
+
+async function getGitHubNews({ fresh = false } = {}) {
+  if (!fresh && newsCache && Date.now() - newsCacheAt < NEWS_CACHE_MS) return newsCache;
+  if (!fresh && newsCacheLoading) return newsCacheLoading;
+  const loading = fetchGitHubNews().then(({ news }) => {
+    newsCache = news;
+    newsCacheAt = Date.now();
+    return news;
+  }).catch((error) => {
+    if (newsCache) {
+      console.error("News refresh failed, serving cached copy:", error.message);
+      return newsCache;
+    }
+    throw error;
+  }).finally(() => {
+    if (newsCacheLoading === loading) newsCacheLoading = null;
+  });
+  newsCacheLoading = loading;
+  return loading;
+}
+
+function setNewsCache(news) {
+  newsCache = news;
+  newsCacheAt = Date.now();
 }
 
 async function saveGitHubNewsItem(item) {
-  const current = await getGitHubNews();
+  // Always read the current file fresh (never the cache) and refuse to write over a file we could not read.
+  const { news: current, sha } = await fetchGitHubNews();
   const existing = current.find((entry) => entry.id === item.id);
   const next = existing
     ? current.map((entry) => entry.id === item.id ? { ...entry, ...item, createdAt: entry.createdAt } : entry)
     : [item, ...current];
-  const file = await getGitHubContent("data/news.json");
-  await putGitHubContent("data/news.json", JSON.stringify(next, null, 2), `Update Mizan article: ${item.id}`, file.sha);
+  if (sha && next.length < current.length) throw new Error("Refusing to shrink the article list while saving");
+  await putGitHubContent("data/news.json", JSON.stringify(next, null, 2), `Update Mizan article: ${item.id}`, sha);
+  setNewsCache(next);
 }
 
 async function uploadImageToGitHub(dataUrl) {
@@ -650,10 +810,11 @@ async function saveNewsItem(item) {
 
 async function deleteNewsItem(id) {
   if (contentGitHubConfigured) {
-    const current = await getGitHubNews();
+    const { news: current, sha } = await fetchGitHubNews();
     const next = current.filter((item) => item.id !== id);
-    const file = await getGitHubContent("data/news.json");
-    await putGitHubContent("data/news.json", JSON.stringify(next, null, 2), `Delete Mizan article: ${id}`, file.sha);
+    if (current.length - next.length > 1) throw new Error("Refusing to delete more than one article");
+    await putGitHubContent("data/news.json", JSON.stringify(next, null, 2), `Delete Mizan article: ${id}`, sha);
+    setNewsCache(next);
     return;
   }
   const pool = await getPool();
@@ -730,20 +891,20 @@ async function getGitHubAnalyticsSummary() {
   const day = 24 * 60 * 60 * 1000;
   const totals = {
     total: events.length,
-    last24h: events.filter((event) => Number(event.created_at) >= now - day).length,
-    last7d: events.filter((event) => Number(event.created_at) >= now - 7 * day).length,
-    last30d: events.filter((event) => Number(event.created_at) >= now - 30 * day).length
+    last24h: events.filter((event) => Number(event.t) >= now - day).length,
+    last7d: events.filter((event) => Number(event.t) >= now - 7 * day).length,
+    last30d: events.filter((event) => Number(event.t) >= now - 30 * day).length
   };
 
   const postMap = new Map();
   for (const event of events) {
-    if (!event.post_id) continue;
-    const postId = String(event.post_id);
+    if (!event.p) continue;
+    const postId = String(event.p);
     const article = newsById.get(postId);
     const existing = postMap.get(postId) || {
       id: postId,
       title: article?.title || postId,
-      category: article?.category || event.category || "home",
+      category: article?.category || event.c || "home",
       visits: 0
     };
     existing.visits += 1;
@@ -759,7 +920,7 @@ async function getGitHubAnalyticsSummary() {
 
   const categoryMap = new Map();
   for (const event of events) {
-    const category = event.category || "home";
+    const category = event.c || "home";
     categoryMap.set(category, (categoryMap.get(category) || 0) + 1);
   }
 
@@ -827,7 +988,13 @@ async function handleApi(request, response, url) {
       await requireAdmin(request);
       return sendJson(response, 200, news);
     }
-    return sendJson(response, 200, news.map(publicNewsItem));
+    return sendJson(response, 200, news.map(listNewsItem));
+  }
+
+  if (url.pathname.startsWith("/api/news/") && request.method === "GET") {
+    const id = decodeURIComponent(url.pathname.replace("/api/news/", ""));
+    const item = await getNewsItem(id);
+    return item ? sendJson(response, 200, publicNewsItem(item)) : sendJson(response, 404, { error: "Not found" });
   }
 
   if (url.pathname === "/api/analytics" && request.method === "GET") {
@@ -836,11 +1003,13 @@ async function handleApi(request, response, url) {
   }
 
   if (url.pathname === "/api/admins/login" && request.method === "POST") {
+    if (loginBlocked(request)) throw tooManyAttempts();
     const body = await readBody(request);
     const username = String(body.username || "").trim();
     const password = String(body.password || "");
     const admins = await getAdmins();
     const found = admins.find((admin) => admin.username === username && admin.passwordHash === hashPassword(password));
+    if (!found) noteLoginFailure(request);
     return found ? sendJson(response, 200, publicAdmin(found)) : sendJson(response, 401, { error: "Invalid login" });
   }
 
@@ -927,6 +1096,10 @@ async function handleApi(request, response, url) {
 }
 
 async function serveStatic(request, response, url) {
+  if (url.pathname === "/admin" || url.pathname === "/admin/" || url.pathname === "/admin.html") {
+    await sendAdminPage(response);
+    return;
+  }
   if (url.pathname === "/" || url.pathname.startsWith("/post/")) {
     await sendIndex(response, request, url);
     return;
