@@ -495,11 +495,29 @@ img { display: block; max-width: 100%; }
   line-height: 1.28;
 }
 
+/* خلاصة المقال: صندوق مستقل بعنوان «باختصار» حتى لا يُظن أنه بداية النص */
 .post-summary {
-  color: var(--muted);
-  font-size: 19px;
-  line-height: 1.85;
-  margin: 0 0 24px;
+  background: var(--primary);
+  border-right: 5px solid var(--gold);
+  border-radius: 6px;
+  padding: 16px 22px 18px;
+  margin: 8px 0 24px;
+}
+
+.post-summary-label {
+  display: inline-block;
+  margin-bottom: 6px;
+  color: var(--primary-strong);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: .2px;
+}
+
+.post-summary p {
+  margin: 0;
+  color: var(--ink);
+  font-size: 20px;
+  line-height: 1.9;
 }
 
 .post-hero {
@@ -1206,5 +1224,10 @@ textarea { resize: vertical; }
     box-shadow: none;
     max-width: none;
     padding: 0;
+  }
+
+  .post-summary {
+    background: none;
+    border-right: 3px solid #999;
   }
 }

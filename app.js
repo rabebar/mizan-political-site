@@ -486,7 +486,10 @@ function renderPostView(id) {
       <span class="story-tag">${categoryNames[item.category] || "خبر"}</span>
       <h1>${item.title}</h1>
       ${authorBlock(item)}
-      <p class="post-summary">${item.summary}</p>
+      <aside class="post-summary" aria-label="خلاصة المقال">
+        <span class="post-summary-label">باختصار</span>
+        <p>${item.summary}</p>
+      </aside>
       <img class="post-hero" src="${item.image || fallbackImage}" alt="">
       <div class="post-body">${formatPostBody(item.body || item.summary)}</div>
     </article>
